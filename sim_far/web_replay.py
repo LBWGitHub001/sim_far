@@ -16,9 +16,18 @@ import numpy as np
 
 from sim_far.ekf import S_VX, S_VY, S_VZ, S_W, S_X, S_Y, S_Z
 from sim_far.experiments import DEFAULT_SPECS, ExperimentSpec
+from sim_far.gimbal_ctrl import GimbalSimulator, make_gimbal_preset
+from sim_far.math_utils import limit_rad
 from sim_far.planner import AutoAimPlanner, PlannerConfig
 from sim_far.rlog_replay import RlogData, _compute_plane_err, _ekf_cfg_from_rlog, parse_rlog
 from sim_far.tracker import TargetEstimator
+
+ROBOT_PRESETS = [
+    {"id": "heavy", "label": "重装 (16m/s, 大惯量 PID+前馈)", "bullet_speed": 16.0, "gimbal_mode": "large_inertia_ff1"},
+    {"id": "infantry", "label": "步兵 (24m/s, 小惯量 PID+前馈)", "bullet_speed": 24.0, "gimbal_mode": "small_inertia_ff1"},
+    {"id": "heavy_ideal", "label": "重装-理想云台对照 (16m/s)", "bullet_speed": 16.0, "gimbal_mode": "ideal"},
+    {"id": "infantry_ideal", "label": "步兵-理想云台对照 (24m/s)", "bullet_speed": 24.0, "gimbal_mode": "ideal"},
+]
 
 
 class IndexedRlog:
@@ -66,13 +75,34 @@ class IndexedRlog:
             return f.read(blen)
 
 
+def _project_armor_plane_uv(pred_xyz: np.ndarray, obs_xyz: np.ndarray) -> Tuple[float, float]:
+    """Project (pred_xyz - obs_xyz) onto horizontal (right) and vertical (up) axes perpendicular to LOS (mm)."""
+    diff = pred_xyz - obs_xyz
+    los_norm = float(np.linalg.norm(obs_xyz))
+    if los_norm < 1e-6:
+        return 0.0, 0.0
+    u_los = obs_xyz / los_norm
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    u_right = np.cross(u_los, world_up)
+    rn = float(np.linalg.norm(u_right))
+    if rn < 1e-6:
+        u_right = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        u_right /= rn
+    u_up = np.cross(u_right, u_los)
+    du_mm = float(np.dot(diff, u_right)) * 1000.0
+    dv_mm = float(np.dot(diff, u_up)) * 1000.0
+    return du_mm, dv_mm
+
+
 def run_replay_payload(
     indexed: IndexedRlog,
     spec: ExperimentSpec,
     bullet_speed: float = 16.0,
     base_delay_s: float = 0.04,
+    gimbal_mode: str = "ideal",
 ) -> Dict[str, Any]:
-    """Run estimator + planner and build compact JSON payload for the web UI."""
+    """Run estimator + planner + optional dual-loop PID gimbal and build JSON payload."""
     data = indexed.data
     ekf_cfg = _ekf_cfg_from_rlog(data.config, imm_enabled=spec.imm_enabled)
     ekf_cfg.r_dist_base *= spec.r_dist_scale
@@ -81,15 +111,29 @@ def run_replay_payload(
     if spec.ca_tau_pred_override is not None:
         ekf_cfg.imm_ca_tau_pred = spec.ca_tau_pred_override
 
+    is_heavy = gimbal_mode.startswith("large_inertia") or bullet_speed < 20.0
     planner = AutoAimPlanner(
         PlannerConfig(
             bullet_speed=bullet_speed,
-            base_delay_s=base_delay_s,
+            base_delay_s=0.02,
+            feeder_delay_s=0.10 if is_heavy else 0.04,
+            feeder_jitter_s=0.005 if is_heavy else 0.010,
+            max_yaw_acc=26.0 if is_heavy else 80.0,
+            k_skip_enabled=True,
             max_pred_sigma_m=spec.max_pred_sigma_m,
             max_nis_gate=spec.max_nis_gate,
             max_mu_ca_gate=spec.max_mu_ca_gate,
         )
     )
+
+    gimbal: Optional[GimbalSimulator] = None
+    if gimbal_mode != "ideal":
+        if gimbal_mode.startswith("small_inertia"):
+            k_ff = 0.0 if gimbal_mode.endswith("ff0") else 1.0
+            gimbal = GimbalSimulator(make_gimbal_preset("small_inertia", k_ff=k_ff))
+        elif gimbal_mode.startswith("large_inertia"):
+            k_ff = 0.0 if gimbal_mode.endswith("ff0") else 1.0
+            gimbal = GimbalSimulator(make_gimbal_preset("large_inertia", k_ff=k_ff))
 
     obs_frames = data.obs_frames
     n = len(obs_frames)
@@ -113,6 +157,9 @@ def run_replay_payload(
     all_hits = 0
     fired_pl_sq: List[float] = []
     fired_hits = 0
+    ctrl_fired_pl_sq: List[float] = []
+    ctrl_fired_hits = 0
+    ctrl_yaw_err_sq: List[float] = []
 
     j_fut = 0
     j_img = 0
@@ -204,6 +251,13 @@ def run_replay_payload(
                 "sig": None,
                 "fire": 0,
                 "err": None,
+                "du": None,
+                "dv": None,
+                "du_id": None,
+                "dv_id": None,
+                "tyaw": None,
+                "myaw": None,
+                "gyaw": None,
             })
             continue
 
@@ -234,11 +288,43 @@ def run_replay_payload(
         pred_xy = None
         fut_xy = None
         err_mm = None
+        du_mm = None
+        dv_mm = None
+        du_id_mm = None
+        dv_id_mm = None
+        tyaw_deg = None
+        myaw_deg = None
+        gyaw_deg = None
         fired = 1 if (plan.valid and plan.fire) else 0
         if fired:
             n_fire += 1
 
         if plan.valid and plan.pred_armor_xyz is not None:
+            tyaw_deg = round(plan.target_yaw * 180.0 / math.pi, 2)
+            myaw_deg = round(plan.aim_yaw * 180.0 / math.pi, 2)
+
+            # Step dual-loop PID + velocity feedforward gimbal if enabled
+            ctrl_du_mm = 0.0
+            ctrl_dv_mm = 0.0
+            if gimbal is not None:
+                gy, _gyv, gp, _gpv = gimbal.step(
+                    t=obs.t,
+                    dt=dt,
+                    cmd_yaw=plan.aim_yaw,
+                    cmd_yaw_vel=plan.aim_yaw_vel,
+                    cmd_pitch=plan.aim_pitch,
+                    cmd_pitch_vel=plan.aim_pitch_vel,
+                    cmd_yaw_acc=plan.aim_yaw_acc,
+                )
+                gyaw_deg = round(gy * 180.0 / math.pi, 2)
+                dy_rad = limit_rad(gy - plan.target_yaw)
+                dp_rad = gp - plan.aim_pitch
+                ctrl_yaw_err_sq.append((dy_rad * 180.0 / math.pi) ** 2)
+                ctrl_du_mm = -plan.target_dist * dy_rad * 1000.0
+                ctrl_dv_mm = plan.target_dist * dp_rad * 1000.0
+            else:
+                gyaw_deg = myaw_deg
+
             pred_xy = [round(float(plan.pred_armor_xyz[0]), 3), round(float(plan.pred_armor_xyz[1]), 3)]
             t_target = obs.t + plan.hit_dt
             while j_fut < n and t_arr[j_fut] < t_target:
@@ -265,7 +351,15 @@ def run_replay_payload(
                         best_obs = obs_a.xyz_in_world
                 if best_obs is not None and math.isfinite(best_pl):
                     fut_xy = [round(float(best_obs[0]), 3), round(float(best_obs[1]), 3)]
-                    err_mm = round(best_pl * 1000.0, 1)
+                    du_ideal, dv_ideal = _project_armor_plane_uv(plan.pred_armor_xyz, best_obs)
+                    du_id_mm = round(du_ideal, 1)
+                    dv_id_mm = round(dv_ideal, 1)
+                    du_tot = du_ideal + ctrl_du_mm
+                    dv_tot = dv_ideal + ctrl_dv_mm
+                    du_mm = round(du_tot, 1)
+                    dv_mm = round(dv_tot, 1)
+                    err_tot_m = math.hypot(du_tot, dv_tot) * 1e-3
+                    err_mm = round(err_tot_m * 1000.0, 1)
                     all_pl_sq.append(best_pl * best_pl)
                     if best_pl <= 0.0675:
                         all_hits += 1
@@ -273,6 +367,9 @@ def run_replay_payload(
                         fired_pl_sq.append(best_pl * best_pl)
                         if best_pl <= 0.0675:
                             fired_hits += 1
+                        ctrl_fired_pl_sq.append(err_tot_m * err_tot_m)
+                        if abs(du_tot) <= 67.5 and abs(dv_tot) <= 27.5:
+                            ctrl_fired_hits += 1
 
         frames_out.append({
             "t": round(obs.t, 4),
@@ -290,11 +387,19 @@ def run_replay_payload(
             "sig": _r(plan.pred_sigma_plane_m * 1000.0, 1) if plan.valid else None,
             "fire": fired,
             "err": err_mm,
+            "du": du_mm,
+            "dv": dv_mm,
+            "du_id": du_id_mm,
+            "dv_id": dv_id_mm,
+            "tyaw": tyaw_deg,
+            "myaw": myaw_deg,
+            "gyaw": gyaw_deg,
         })
 
     summary = {
         "log": indexed.path.name,
         "variant": spec.name,
+        "gimbal_mode": gimbal_mode,
         "total_frames": n,
         "tracking_frames": n_track,
         "jpeg_frames": len(indexed.jpeg_index),
@@ -305,6 +410,9 @@ def run_replay_payload(
         "all_hit_rate": _r((all_hits / len(all_pl_sq) * 100.0) if all_pl_sq else float("nan"), 1),
         "fired_plane_rmse_mm": _r((math.sqrt(float(np.mean(fired_pl_sq))) * 1000.0) if fired_pl_sq else float("nan"), 1),
         "fired_hit_rate": _r((fired_hits / len(fired_pl_sq) * 100.0) if fired_pl_sq else float("nan"), 1),
+        "ctrl_yaw_rmse_deg": _r(math.sqrt(float(np.mean(ctrl_yaw_err_sq))) if ctrl_yaw_err_sq else 0.0, 2),
+        "ctrl_fired_rmse_mm": _r((math.sqrt(float(np.mean(ctrl_fired_pl_sq))) * 1000.0) if ctrl_fired_pl_sq else float("nan"), 1),
+        "ctrl_fired_box_hit": _r((ctrl_fired_hits / len(ctrl_fired_pl_sq) * 100.0) if ctrl_fired_pl_sq else float("nan"), 1),
     }
     return {"summary": summary, "frames": frames_out}
 
@@ -345,8 +453,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <header>
   <h1>sim_far Replay</h1>
   <label>Log: <select id="logSelect"></select></label>
-  <label>方案: <select id="varSelect"></select></label>
-  <label>弹速(m/s): <input id="vInput" type="number" value="16" step="0.5" style="width:58px"></label>
+  <label>兵种: <select id="robotSelect"></select></label>
   <button class="primary" id="loadBtn">加载回放</button>
   <span id="statusTxt" style="color:var(--muted)">就绪</span>
 </header>
@@ -362,18 +469,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="card">
     <div class="card-title">
-      <span>2D 俯视轨迹 (世界系 X-Y)</span>
-      <span><span style="color:#58a6ff">● 观测</span> <span style="color:#3fb950">● 预测(0.33s)</span> <span style="color:#d29922">◆ 未来真值</span></span>
+      <span>装甲板靶面散布对比 (135×55 mm)</span>
+      <span id="armorMeta"><span style="color:#3fb950">● FIRE命中</span> <span style="color:#f85149">● FIRE脱靶</span> <span style="color:#8b949e">● HOLD</span> <span style="color:#ffd33d">◉ 当前帧</span></span>
     </div>
-    <div class="card-body"><canvas id="topCanvas"></canvas></div>
+    <div class="card-body" style="display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#30363d;">
+      <canvas id="idealCanvas"></canvas>
+      <canvas id="ctrlCanvas"></canvas>
+    </div>
   </div>
   <div class="charts-col">
     <div class="card">
-      <div class="card-title"><span>速度估计 (vx, vy, vyaw)</span><span id="velMeta">-</span></div>
+      <div class="card-title"><span>速度 &amp; 角速度 (vx, vy, vyaw)</span><span id="velMeta">-</span></div>
       <div class="card-body"><canvas id="velCanvas"></canvas></div>
     </div>
     <div class="card">
-      <div class="card-title"><span>0.33s 平面误差 (mm) &amp; σ_plane (mm) &amp; mu_ca</span><span id="errMeta">-</span></div>
+      <div class="card-title">
+        <span>Yaw 跟踪对比 (deg): <span style="color:#58a6ff">━ 目标yaw</span> <span style="color:#3fb950">━ MPC滤波yaw</span> <span style="color:#f85149">━ 云台yaw</span></span>
+        <span id="errMeta">-</span>
+      </div>
       <div class="card-body"><canvas id="errCanvas"></canvas></div>
     </div>
   </div>
@@ -403,10 +516,11 @@ let playAcc = 0;
 let lastImgIdx = -2;
 
 const logSel = document.getElementById('logSelect');
-const varSel = document.getElementById('varSelect');
+const robotSel = document.getElementById('robotSelect');
 const scrubber = document.getElementById('scrubber');
 const camImg = document.getElementById('camImg');
-const topCanvas = document.getElementById('topCanvas');
+const idealCanvas = document.getElementById('idealCanvas');
+const ctrlCanvas = document.getElementById('ctrlCanvas');
 const velCanvas = document.getElementById('velCanvas');
 const errCanvas = document.getElementById('errCanvas');
 
@@ -418,13 +532,13 @@ async function init() {
     o.value = l.name; o.textContent = `${l.name} (${l.size_mb} MB)`;
     logSel.appendChild(o);
   });
-  d.variants.forEach(v => {
+  (d.robot_presets || []).forEach(r => {
     const o = document.createElement('option');
-    o.value = v; o.textContent = v;
-    varSel.appendChild(o);
+    o.value = r.id; o.textContent = r.label;
+    robotSel.appendChild(o);
   });
   if (d.default_log) logSel.value = d.default_log;
-  varSel.value = 'baseline+gate_55mm';
+  robotSel.value = 'heavy';
   if (d.logs.length > 0) loadReplay();
 }
 
@@ -437,8 +551,8 @@ async function loadReplay() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
       log: logSel.value,
-      variant: varSel.value,
-      bullet_speed: parseFloat(document.getElementById('vInput').value) || 16.0
+      variant: 'baseline_auto_aim',
+      robot_preset: robotSel.value
     })
   });
   const d = await res.json();
@@ -455,11 +569,10 @@ async function loadReplay() {
   document.getElementById('statusTxt').textContent = `已加载 ${s.total_frames} 帧 (${s.jpeg_frames} 张图像)`;
   document.getElementById('metricsBar').innerHTML = `
     <span>方案: <b>${s.variant}</b></span>
-    <span>NIS: <b>${s.nis_mean}</b></span>
-    <span>dV_rms: <b>${s.dv_rms} m/s</b></span>
+    <span>云台: <b>${s.gimbal_mode}</b> (Yaw跟踪RMSE <b>${s.ctrl_yaw_rmse_deg}°</b>)</span>
     <span>发弹窗口: <b>${s.fire_rate}%</b></span>
-    <span>全帧0.33s误差/命中: <b>${s.all_plane_rmse_mm} mm / ${s.all_hit_rate}%</b></span>
-    <span>发弹帧0.33s误差/命中: <b class="good">${s.fired_plane_rmse_mm} mm / ${s.fired_hit_rate}%</b></span>
+    <span>理想云台发弹RMSE/命中: <b>${s.fired_plane_rmse_mm} mm / ${s.fired_hit_rate}%</b></span>
+    <span>闭环云台发弹RMSE/板面命中: <b class="good">${s.ctrl_fired_rmse_mm} mm / ${s.ctrl_fired_box_hit}%</b></span>
   `;
   renderFrame(0);
 }
@@ -476,80 +589,107 @@ function renderFrame(idx) {
   fb.className = 'badge ' + (f.fire ? 'fire' : 'hold');
   document.getElementById('camMeta').textContent = `state=${f.st} | img=${f.img}`;
   document.getElementById('velMeta').textContent = `vx=${f.vx ?? '-'} vy=${f.vy ?? '-'} w=${f.w ?? '-'}`;
-  document.getElementById('errMeta').textContent = `err=${f.err ?? '-'}mm | σ=${f.sig ?? '-'}mm | mu_ca=${f.mu_ca}`;
+  document.getElementById('errMeta').textContent = `目标=${f.tyaw ?? '-'}° | MPC=${f.myaw ?? '-'}° | 云台=${f.gyaw ?? '-'}°`;
 
   if (f.img >= 0 && f.img !== lastImgIdx) {
     lastImgIdx = f.img;
     camImg.src = `/api/frame/${f.img}`;
   }
-  drawTopDown(f);
+  drawArmorScatter(idealCanvas, f, 'du_id', 'dv_id', '理想云台对照');
+  drawArmorScatter(ctrlCanvas, f, 'du', 'dv', '实际云台 (PID+前馈)');
   drawLineChart(velCanvas, curIdx, [
     {key:'vx', color:'#58a6ff', label:'vx'},
     {key:'vy', color:'#3fb950', label:'vy'},
     {key:'w', color:'#d29922', label:'vyaw'}
-  ], -3, 3);
+  ], -3, 3, false);
   drawLineChart(errCanvas, curIdx, [
-    {key:'err', color:'#f85149', label:'err(mm)'},
-    {key:'sig', color:'#58a6ff', label:'σ(mm)'}
-  ], 0, 200);
+    {key:'tyaw', color:'#58a6ff', label:'目标yaw'},
+    {key:'myaw', color:'#3fb950', label:'MPC yaw'},
+    {key:'gyaw', color:'#f85149', label:'云台yaw'}
+  ], -10, 10, true);
 }
 
-function drawTopDown(f) {
-  const ctx = topCanvas.getContext('2d');
-  const w = topCanvas.width = topCanvas.clientWidth;
-  const h = topCanvas.height = topCanvas.clientHeight;
+function drawArmorScatter(canvas, f, duKey, dvKey, subtitle) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width = canvas.clientWidth;
+  const h = canvas.height = canvas.clientHeight;
   ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, w, h);
 
-  // Center view around current obs or est
-  const ref = f.est || f.obs || [4.4, 0.0];
-  const scale = Math.min(w, h) / 2.2; // 2.2m span
-  const toScreen = (pt) => [w/2 + (pt[0] - ref[0])*scale, h/2 - (pt[1] - ref[1])*scale];
+  // Scale: show ±160mm horizontally, ±110mm vertically (1:1 aspect ratio)
+  const scale = Math.min(w / 320, h / 220);
+  const cx = w / 2, cy = h / 2;
+  const toX = (du) => cx + du * scale;
+  const toY = (dv) => cy - dv * scale;
 
-  // Grid
+  // Subtitle
+  ctx.fillStyle = '#8b949e'; ctx.font = 'bold 11px sans-serif';
+  ctx.fillText(subtitle, 8, 16);
+
+  // Concentric reference rings (50mm, 100mm, 150mm)
   ctx.strokeStyle = '#21262d'; ctx.lineWidth = 1;
-  for (let dx = -2; dx <= 2; dx += 0.5) {
-    const [sx, sy] = toScreen([Math.round(ref[0]*2)/2 + dx, Math.round(ref[1]*2)/2 + dx]);
-    ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, h); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(w, sy); ctx.stroke();
-  }
+  ctx.font = '10px sans-serif'; ctx.fillStyle = '#6e7681';
+  [50, 100, 150].forEach(r => {
+    ctx.beginPath(); ctx.arc(cx, cy, r * scale, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillText(r + 'mm', cx + r * scale + 2, cy - 3);
+  });
 
-  // Trail (last 40 frames)
-  ctx.strokeStyle = 'rgba(88,166,255,0.35)'; ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  let started = false;
-  for (let i = Math.max(0, curIdx - 40); i <= curIdx; i++) {
-    if (frames[i].obs) {
-      const [sx, sy] = toScreen(frames[i].obs);
-      if (!started) { ctx.moveTo(sx, sy); started = true; } else ctx.lineTo(sx, sy);
+  // Crosshair axes
+  ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(w, cy); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, h); ctx.stroke();
+
+  // Small armor plate (135mm wide x 55mm tall)
+  const aw = 135 * scale, ah = 55 * scale;
+  ctx.fillStyle = 'rgba(33, 38, 45, 0.85)';
+  ctx.strokeStyle = '#58a6ff';
+  ctx.lineWidth = 2;
+  ctx.fillRect(cx - aw / 2, cy - ah / 2, aw, ah);
+  ctx.strokeRect(cx - aw / 2, cy - ah / 2, aw, ah);
+
+  // Glowing left & right lightbars
+  const lbw = Math.max(3, 7 * scale);
+  ctx.fillStyle = '#ff6b6b';
+  ctx.fillRect(cx - aw / 2 - lbw / 2, cy - ah / 2, lbw, ah);
+  ctx.fillRect(cx + aw / 2 - lbw / 2, cy - ah / 2, lbw, ah);
+
+  // Armor center label
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.font = `bold ${Math.round(ah * 0.65)}px sans-serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('3', cx, cy + 1);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+
+  // Plot scatter points
+  for (let i = 0; i < frames.length; i++) {
+    const p = frames[i];
+    const du = p[duKey], dv = p[dvKey];
+    if (du === null || du === undefined || dv === null || dv === undefined) continue;
+    if (Math.abs(du) > 180 || Math.abs(dv) > 130) continue;
+    const x = toX(du), y = toY(dv);
+    const hit = (Math.abs(du) <= 67.5 && Math.abs(dv) <= 27.5);
+    if (!p.fire) {
+      ctx.fillStyle = 'rgba(139, 148, 158, 0.22)';
+      ctx.fillRect(x - 1, y - 1, 2, 2);
+    } else {
+      ctx.fillStyle = hit ? 'rgba(63, 185, 80, 0.55)' : 'rgba(248, 81, 73, 0.65)';
+      ctx.beginPath(); ctx.arc(x, y, 2.0, 0, Math.PI * 2); ctx.fill();
     }
   }
-  ctx.stroke();
 
-  if (f.obs) {
-    const [sx, sy] = toScreen(f.obs);
-    ctx.fillStyle = '#58a6ff'; ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI*2); ctx.fill();
-  }
-  if (f.est) {
-    const [sx, sy] = toScreen(f.est);
-    ctx.strokeStyle = '#8b949e'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.arc(sx, sy, 0.2 * scale, 0, Math.PI*2); ctx.stroke();
-  }
-  if (f.pred) {
-    const [sx, sy] = toScreen(f.pred);
-    if (f.sig) {
-      ctx.strokeStyle = f.fire ? 'rgba(63,185,80,0.45)' : 'rgba(248,81,73,0.45)';
-      ctx.beginPath(); ctx.arc(sx, sy, (f.sig/1000.0) * scale, 0, Math.PI*2); ctx.stroke();
-    }
-    ctx.fillStyle = '#3fb950'; ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI*2); ctx.fill();
-  }
-  if (f.fut) {
-    const [sx, sy] = toScreen(f.fut);
-    ctx.fillStyle = '#d29922';
-    ctx.fillRect(sx - 4, sy - 4, 8, 8);
+  // Highlight current frame's landing point
+  const fdu = f[duKey], fdv = f[dvKey];
+  if (fdu !== null && fdu !== undefined && fdv !== null && fdv !== undefined) {
+    const x = toX(Math.max(-155, Math.min(155, fdu)));
+    const y = toY(Math.max(-105, Math.min(105, fdv)));
+    ctx.strokeStyle = '#ffd33d'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#ffd33d';
+    ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd33d'; ctx.font = '10px monospace';
+    ctx.fillText(`(${fdu >= 0 ? '+' : ''}${fdu}, ${fdv >= 0 ? '+' : ''}${fdv}) mm`, 8, h - 8);
   }
 }
 
-function drawLineChart(canvas, idx, series, yMin, yMax) {
+function drawLineChart(canvas, idx, series, yMin, yMax, autoRange) {
   const ctx = canvas.getContext('2d');
   const w = canvas.width = canvas.clientWidth;
   const h = canvas.height = canvas.clientHeight;
@@ -559,12 +699,32 @@ function drawLineChart(canvas, idx, series, yMin, yMax) {
   const i0 = Math.max(0, idx - Math.floor(win * 0.7));
   const i1 = Math.min(frames.length - 1, i0 + win);
   const span = Math.max(1, i1 - i0);
+
+  if (autoRange) {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = i0; i <= i1; i++) {
+      series.forEach(s => {
+        const v = frames[i][s.key];
+        if (v !== null && v !== undefined) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      });
+    }
+    if (lo < hi) {
+      const mid = (lo + hi) / 2;
+      const half = Math.max(2.0, (hi - lo) * 0.65);
+      yMin = mid - half;
+      yMax = mid + half;
+    }
+  }
+
   const toX = (i) => ((i - i0) / span) * w;
   const toY = (v) => h - ((v - yMin) / (yMax - yMin)) * h;
 
-  // Zero / 67.5mm reference line
+  // Center / zero reference line
   ctx.strokeStyle = '#30363d'; ctx.lineWidth = 1;
-  const refY = yMin < 0 ? toY(0) : toY(67.5);
+  const refY = autoRange ? h / 2 : toY(0);
   ctx.beginPath(); ctx.moveTo(0, refY); ctx.lineTo(w, refY); ctx.stroke();
 
   series.forEach(s => {
@@ -579,6 +739,11 @@ function drawLineChart(canvas, idx, series, yMin, yMax) {
     }
     ctx.stroke();
   });
+
+  // Y-axis min/max labels
+  ctx.fillStyle = '#6e7681'; ctx.font = '10px monospace';
+  ctx.fillText(yMax.toFixed(1), 4, 12);
+  ctx.fillText(yMin.toFixed(1), 4, h - 4);
 
   // Cursor line
   const cx = toX(idx);
@@ -676,6 +841,7 @@ def serve_replay(
                 self._send_json({
                     "logs": logs,
                     "variants": [s.name for s in DEFAULT_SPECS],
+                    "robot_presets": ROBOT_PRESETS,
                     "default_log": default_log or (logs[0]["name"] if logs else None),
                 })
                 return
@@ -714,7 +880,11 @@ def serve_replay(
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             log_name = body.get("log", "")
             var_name = body.get("variant", "baseline_auto_aim")
-            bullet_speed = float(body.get("bullet_speed", 16.0))
+            preset_id = body.get("robot_preset", "heavy")
+            presets_by_id = {r["id"]: r for r in ROBOT_PRESETS}
+            preset = presets_by_id.get(preset_id, ROBOT_PRESETS[0])
+            gimbal_mode = str(preset["gimbal_mode"])
+            bullet_speed = float(preset["bullet_speed"])
 
             lp = logs_dir / log_name
             if not lp.is_file():
@@ -728,7 +898,7 @@ def serve_replay(
                 indexed = indexed_cache[log_name]
                 active_state["indexed"] = indexed
 
-            payload = run_replay_payload(indexed, spec, bullet_speed=bullet_speed)
+            payload = run_replay_payload(indexed, spec, bullet_speed=bullet_speed, gimbal_mode=gimbal_mode)
             self._send_json(payload)
 
     server = ThreadingHTTPServer((host, port), Handler)

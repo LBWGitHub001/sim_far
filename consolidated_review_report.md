@@ -1,109 +1,72 @@
-# Consolidated Design Review Report (`sim_far_design.md`)
+# 综合评审报告（Consolidated Review Report）
 
-* **Target Document:** `docs/designs/sim_far_design.md` (Lines 1–272; `FeatureRange: 1..181`, `DetailedRange: 182..272`)
-* **Date:** 2026-12-23
-* **Mode:** Uninterrupted Full Flow (7 Parallel Goldfish Reviewers: `egm-zoom-out`, `egm-inventive-catalyst`, `egm-comprehension`, `egm-design`, `egm-structural`, `egm-style`, `egm-implementation-readiness`)
-
----
-
-## Executive Summary
-
-本次全流程评审共识别出 **4 项 🔴 Blocker**、**9 项 🟡 Major** 与 **5 项 🟢 Nit**。核心阻塞点集中在：
-1. **0.3125 s 前向预测目标与多装甲板可见性定义不清**（小陀螺下 0.3125 s 内目标旋转约 107°，必须明确多装甲板输入规则与预测时刻的目标装甲板选择规则）。
-2. **4 装甲板 $\frac{\pi}{2}$ 对称性导致原始 yaw RMSE 与全状态 NEES 失效**（必须规定周期性 ID 对齐、角度归一化及可观公共子空间 NEES）。
-3. **单文件离线 HTML 与 `pyproject.toml` 依赖矛盾**（未声明 `plotly` 或内嵌 `plotly.min.js` 策略）。
-4. **“1:1 复刻 `auto_aim_`”缺少仓库路径/Commit 锚定与默认参数表**。
+* **评审目标文档**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md)（`FeatureRange: 1..136`，`DetailedRange: 137..185`）
+* **执行模式**：Uninterrupted Full Flow（`egm-zoom-out`、`egm-inventive-catalyst`、`egm-comprehension`、`egm-design`、`egm-implementation-readiness`）
+* **日期**：2026-12-24
 
 ---
 
-## Prioritized Action Items
+## 一、优先整改清单（Prioritized Action Items）
 
-### 🔴 Blocker (Must Fix Before Implementation)
+### 🔴 Blocker（阻断级 — 必须先修正才能进入实现）
 
-* **B1. 明确每帧多装甲板输入规则与 0.3125 s 前向预测评估目标** *(Design #1, Impl-Readiness #4)*
-  * **问题**：4 装甲板底盘单帧可见 1~2 块装甲板，且在 `spin` 场景（4~8 rad/s）下 0.3125 s 内目标旋转 72°~143°。文档未说明 `PoseSolver`/`Estimator` 是接收单帧全部可见装甲板列表还是单块装甲板，也未说明 `t + 0.3125 s` 时评估的是“当前观测板”还是“预测时刻最正对相机的板”。
-  * **修复建议**：明确每帧传递全部可见装甲板列表（对齐 `auto_aim_`）；定义 `t + dt_pred` 评估目标为该时刻真值中最正对相机的装甲板，与估计器预测出的最正对相机装甲板中心做匹配对比。
+#### B1. 拨弹盘延迟在“云台跟踪提前量”与“连续跟板”中被双重计入（物理模型致命错误）
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L72-L76)（`#### 模块 A：含拨弹盘延迟的不动点提前量解算`，“将 `Planner::solve_hit_dt` 中的基础延迟扩展为：$t_{\text{base}} = t_{\text{comm}} + t_{\text{feed,nom}}$”）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L109-L113)（`#### 模块 E：1 kHz 下位机控制器与双门控击发`）
+* **问题根因**：若云台跟踪的是包含 `t_feed`（重装 `100 ms`）的参考角，且在 $t_0$ 触发拨弹后云台继续沿轨迹跟板，则弹丸在 $t_0 + 100\text{ ms}$ 出膛时枪口实际指向 $t_0 + 200\text{ ms} + t_{\text{fly}}$（**重复计入 `100 ms`**，12 rad/s 下偏转 $68.8^\circ$）。反之若触发后冻结云台，则破坏了“同速跟板抵御拨弹抖动”的核心前提。
+* **整改方案**：将**瞄准提前量**与**拨弹触发提前量**解耦：
+  1. 云台轨迹仅跟踪 `t_comm + t_fly`（**不含 `t_feed`**），确保弹丸在锁板段任意出膛时刻 $t_{\text{exit}}$，枪口都恰好对准 $t_{\text{exit}} + t_{\text{fly}}$ 的命中点；
+  2. `t_feed` 仅用于**击发触发提前判定**：在 $t_0$ 触发拨弹的前提是预期 $[t_0, t_0 + t_{\text{feed}} + \sigma]$ 潜伏期结束时的出膛点 $t_{\text{exit}}$ 落在 `VELOCITY_LOCK` 窗口内（必要时在回拉末段提前触发拨弹）。
 
-* **B2. 解决 4 装甲板 $\frac{\pi}{2}$ 对称性对 yaw RMSE 与 NEES 的破坏** *(Design #2, Impl-Readiness #4)*
-  * **问题**：若跟踪器初始化在第 $k$ 块板而非真值 0 号板，估计 `yaw` 会永久偏移 $k\frac{\pi}{2}$ 且 `r0..r3, h1..h3` 循环错位；同时 15D CV EKF 与 15+18D CV-CA IMM 维度不同，且匀速场景下未观测板的 $r_i, h_i$ 不可观。
-  * **修复建议**：评估时对装甲板 ID 做循环对齐并对 `yaw` 残差做 $[-\pi, \pi]$ 归一化；将 NEES 统一限定在公共可观运动学子空间（6D `[x, vx, y, vy, z, vz]` 或 8D `[..., yaw, w]`）上计算，明确自由度与 95% $\chi^2$ 阈值。
+#### B2. `VisionToGimbal` 串口协议缺失 1 kHz 双门控必需字段，且存在单位/时钟域/超时漏洞
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L97-L102)（`#### 模块 D：串口下行协议升级`）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L109-L113)（`#### 模块 E`，“$|\psi_{\text{gimbal}} - \psi_{\text{target}}(t)| < \frac{0.0675}{d}$”）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L183-L185)（阶段二步骤 7）
+* **问题根因**：
+  1. 协议仅新增 `a_yaw, a_pitch, target_yaw, fire_armed, stamp_ms`，**缺少 `target_vyaw`（目标角速度）与 `distance`（或预计算的 `yaw_tol`）**，下位机无法执行双门控；
+  2. 协议用 `deg / deg/s²`，控制器与门控公式用 `rad / rad/s²`，未明确转换边界；
+  3. 上位机 `stamp_ms` 与下位机无时钟同步，且丢包时二阶外推 $\frac{1}{2}\ddot{\psi}\Delta t^2$ 无超时上限，30–50 ms 丢包即二次发散。
+* **整改方案**：补全 `VisionToGimbal` 字节偏移表（含 `target_vyaw`、`yaw_tol`、端序/打包/CRC），统一物理单位转换边界；外推 $\Delta t$ 改用下位机本地收包时刻起算并加硬上限 $\Delta t_{\max} \approx 15\text{–}20\text{ ms}$（超时清零 `fire_armed` 并衰减 `a_yaw`）。
 
-* **B3. 解决单文件离线 HTML 与 Plotly.js 打包策略矛盾** *(Zoom-Out #1, Comprehension #1, Design #5, Impl-Readiness #1)*
-  * **问题**：NFR 要求单文件离线自包含 HTML，但 `pyproject.toml` 仅声明 `numpy`、`opencv-python`、`pyyaml`（无 `plotly`），未说明 Plotly.js 如何内嵌；且使用 Plotly 声明式 1,000 帧动画会导致文件臃肿与卡顿。
-  * **修复建议**：在 `pyproject.toml` 中明确加入 `plotly`（使用 `include_plotlyjs=True` 内嵌）或声明本地 vendored `plotly.min.js`；用轻量级 JS 滑块事件（`Plotly.react`/`restyle`）或静态可缩放多子图替代声明式 1,000 帧动画。
-
-* **B4. 补充 `auto_aim_` 源码路径/Commit 锚定与默认参数/场景数值定义** *(Zoom-Out #2, Comprehension #2, Impl-Readiness #2, #3)*
-  * **问题**：多处要求 1:1 复刻 `auto_aim_` `main` 分支，但未给出本地路径或 Commit SHA，也未列出 `CameraConfig`、`EkfConfig` 及 3 类场景（初始位置、速度、加速度阶跃、底盘 $r_0..r_3, h_1..h3$）的具体默认值。
-  * **修复建议**：记录 `/Users/lbw/Project/RM2027/auto_aim_` 路径与当前 Commit SHA，并在设计文档中内联默认相机内参、滤波器参数表及 3 类场景的具体运动学参数。
-
----
-
-### 🟡 Major (Should Fix Before Implementation)
-
-* **M1. 显式分离真值 `R_gimbal2world_gt` 与带噪 `R_gimbal2world_meas`** *(Design #4)*
-  * `Sensor/Projection` 与 `Metrics` 必须使用无噪声 `R_gimbal2world_gt`，`PoseSolver` 使用叠加 IMU 噪声后的 `R_gimbal2world_meas`，否则 IMU 噪声会在投影与反投影中相互抵消。
-
-* **M2. 修正掠射角可见性截断阈值（避免人为制造 PnP 退化）** *(Design #3, Impl-Readiness #3)*
-  * 仅按 $< 90^\circ$ 背面剔除会把 $75^\circ\text{–}89^\circ$ 极端掠射角装甲板送入 IPPE，制造脱离实车检测器行为的 PnP 爆炸。增加可配置最大入射角阈值（如 `max_view_angle_deg = 65.0`）及图像边界裁剪规则。
-
-* **M3. 引入反事实消融流以实现真正的因果误差归因** *(Inventive-Catalyst #1)*
-  * 仅靠被动标记 `ippe_flipped` 只能看相关性；在 `PoseSolver` 与 `Estimator` 间解耦观测流接口，允许同一估计器在 `Oracle GT 位姿`、`真值消歧 BA（无 IPPE 翻转）` 与 `完整 IPPE+BA` 三条流上对比，直接量化各环节对 0.3125 s 预测误差的因果贡献。
-
-* **M4. 补充 Warmup 剔除、跟丢统计与 `PoseSolver` 异常保护** *(Design #6, Impl-Readiness #4)*
-  * 定义 `PoseSolver` 遇到 0 解/NaN/奇异 $J^T J$ 时的跳过与计数机制；增加稳态统计前的 Warmup 剔除窗口（如前 0.5 s）；输出 `track_availability_rate` 并明确未收敛/漏检帧在 RMSE 与命中率分母中的处理规则。
-
-* **M5. 在单测中增加数值雅可比校验与合成 Golden Trace 扩展契约** *(Design #7, Inventive-Catalyst #2)*
-  * 即使暂不做实车 Golden Trace，也应在 `test_solver.py` / `test_estimator.py` 中强制加入 4-DoF BA 解析雅可比与 EKF $H$ 矩阵的有限差分校验，以及 0 噪声恒等测试；同时保留将合成 2D 角点+IMU 导出为离线夹具的能力。
-
-* **M6. 明确 `run_simulation`、`SimulationResult` 多估计器契约与 JSON/CSV Schema** *(Impl-Readiness #4, #5)*
-  * 统一 `SimulationResult` 为多估计器结构（`dict[str, list[EstimatorFrame]]` + `dict[str, MetricsSummary]`），定义 `ippe_flipped` 判定公式及 `summary.json` / `frames.csv` 字段清单。
-
-* **M7. YAGNI 精简未使用的 YAML 配置层与推测性噪声模式** *(Zoom-Out #3, Impl-Readiness #5)*
-  * 当前 CLI 未暴露 `--config`，`pyyaml` 与可选 YAML 加载处于悬空状态；首版可移除 `pyyaml`（或补齐 `--config`），并将首版噪声聚焦在“高斯像素噪声 + 轻微 IMU 噪声”。
-
-* **M8. 校准“1:1 复刻”表述并清除营销化措辞** *(Style #1, #2)*
-  * 将 `1:1 复刻` 校准为 `按源码逻辑复现（数值对齐待后续 Golden Trace 验证）`；将 `零门槛`、`零部署`、`平滑接入` 替换为客观技术描述。
-
-* **M9. 提升 `## Future Improvements` 为独立 H2 章节** *(Structural #1)*
-  * 将 `### Future Improvements` 从 `## Non-Functional Requirements` 下移出并提升为 H2，保持语义层级一致。
+#### B3. 1 kHz 双门控与 5 态状态机缺少精确转换阈值、单发锁存及上下位机闭环
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L83-L85)（`#### 模块 B`，“状态机与板号承诺”）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L109-L113)（`#### 模块 E`）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L146) & [L154-L155](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L154-L155)
+* **问题根因**：
+  1. 1 kHz 门控缺少单发锁存（one-shot latch）与冷却时间，进入窗口会在数毫秒内重复触发拨弹；
+  2. 上位机 `VELOCITY_LOCK -> POST_FIRE_COAST` 需要知晓下位机已击发，但上行协议无回传机制；
+  3. $\alpha_{\text{lock}}$、`P_vyaw` 收敛阈值、`v_tol`（`fire_vyaw_tol`）、`POST_FIRE_COAST` 时长及目标反转/急停/丢帧时的异常回退条件全部缺失。
+* **整改方案**：简化状态机（去除冗余的 `ACQUIRE` 与 `POST_FIRE_COAST`，收缩为 `locked_plate_id + SLEW/LOCK` 两态），补充完整转换阈值表、下位机单发锁存/冷却时间及 `v_tol` 量化公式。
 
 ---
 
-### 🟢 Nit (Polish & Consistency)
+### 🟡 Major（重要级 — 架构简化与鲁棒性必改）
 
-* **N1. 统一性能上界表述为 `≤ 5 秒`** *(Style #3)*：替换 `数秒内` 与 `2~5 秒内`。
-* **N2. 补充 `test_estimator.py` 具体数值容差** *(Impl-Readiness #6)*：例如无噪声 `state_at(0.3125)` 3D 误差 `< 1e-2 m`。
-* **N3. 明确 `dt_pred` 为固定基准常量 `0.3125 s`** *(Design #8)*：而非随瞬时距离动态变化。
-* **N4. 补充 `auto_aim_` 专有缩写与字段释义** *(Comprehension #3, #4, #5)*：首次出现时解释 `ypd`、`expand_p0_15`、`huber_k`、`r0..r3`/`h1..h3` 及 `NEES`/`NIS`。
-* **N5. 统一列表符号（`* `）、分隔线（`---`）与中英文标题风格** *(Structural #2, #3, #4; Style #4; Zoom-Out #4)*。
+#### M1. 时变权重 $Q_k$ 破坏 TinyMPC 离线缓存且 200 ms 时域不足以覆盖 $k$-skip 周期（262–393 ms）
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L87-L95)（`#### 模块 C：时变权重 TinyMPC 规划器`）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L147) & [L180](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L180)
+* **问题与建议**：时变 $Q_k$ 使 TinyMPC 离线 Riccati 预计算失效；同时 21 步（200 ms）窗口短于重装 $k=3$ 的 393 ms 周期，回拉前半段“看不见”锁板入口。建议**直接定稿采用固定 $Q$ + 回拉段解析三次/五次多项式参考轨迹 `Xref`**（或非均匀步长网格），既保留 TinyMPC 预计算速度，又消除 L180 二选一未决问题。
 
----
+#### M2. $k$ 值计算缺少施密特滞回、忽略目标平移分量，且位置门控未考虑 $\cos\alpha$ 投影与 Pitch 轴
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L79-L82)（`动态 k 值计算`）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L112)（位置门控公式）
+* **问题与建议**：临界转速处 $k$ 值会在 2↔3 抖动，需加滞回带并在 $a_{\max}$ 中扣除目标平移角加速度裕度；位置门控应修正为 $\frac{0.0675\cos\alpha - r_{\text{margin}}}{d}$，并补充 Pitch 轴容差判定（`55 mm` 高度比水平宽度更窄）。
 
-## Traceability Matrix
-
-| Consolidated Item | Source Reviewer Findings |
-| :--- | :--- |
-| **B1** (0.3125 s Target & Multi-Armor) | `egm-design` #1, `egm-implementation-readiness` #4 |
-| **B2** (4-Armor Symmetry & NEES Subspace) | `egm-design` #2, `egm-implementation-readiness` #4 |
-| **B3** (Plotly.js Bundling & Offline HTML) | `egm-zoom-out` #1, `egm-comprehension` #1, `egm-design` #5, `egm-implementation-readiness` #1 |
-| **B4** (`auto_aim_` Path/Commit & Defaults) | `egm-zoom-out` #2, `egm-comprehension` #2, `egm-implementation-readiness` #2, #3 |
-| **M1** (GT vs. Noisy `R_gimbal2world`) | `egm-design` #4 |
-| **M2** (Grazing-Angle Visibility Cutoff) | `egm-design` #3, `egm-implementation-readiness` #3 |
-| **M3** (Counterfactual Causal Attribution) | `egm-inventive-catalyst` #1 |
-| **M4** (Warmup, Track-Loss & Solver Guards) | `egm-design` #6, `egm-implementation-readiness` #4 |
-| **M5** (Finite-Diff Jacobian & Fixture Contract) | `egm-design` #7, `egm-inventive-catalyst` #2 |
-| **M6** (Multi-Estimator Schema & JSON/CSV) | `egm-implementation-readiness` #4, #5 |
-| **M7** (YAGNI YAML & Speculative Noise) | `egm-zoom-out` #3, `egm-implementation-readiness` #5 |
-| **M8** (Calibrate 1:1 Claim & Style) | `egm-style` #1, #2 |
-| **M9** (Promote Future Improvements H2) | `egm-structural` #1 |
-| **N1–N5** (Nits & Polish) | `egm-style` #3, #4, `egm-implementation-readiness` #6, `egm-design` #8, `egm-comprehension` #3–#5, `egm-structural` #2–#4, `egm-zoom-out` #4 |
+#### M3. 缺少消融验证顺序、参数默认值、拨弹随机分布定义与量化验收标准
+* **引用位置**：[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L143-L166)（阶段一）、[design_draft.md](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L172-L185)（阶段二）
+* **问题与建议**：补充各新增参数默认值表、固定拨弹抖动分布（如截断高斯 + RNG seed）、明确阶段一消融顺序（先验证 `k-skip + J*a_yaw`，确认 100 Hz 上位机门控确实不足再下沉 1 kHz MCU 门控）及阶段一→阶段二的量化命中率准入门槛。
 
 ---
 
-## Comprehension Paraphrase (Stage 6 Verbatim)
+### 🟢 Nit（细节优化）
 
-### Feature Spec paraphrase
-> This document proposes `sim_far`, a standalone pure-Python simulation and diagnostics framework designed to isolate why an existing RoboMaster auto-aim backend produces excessive velocity estimation noise at 5 m range (where a 16 m/s projectile requires a ~0.3125 s forward prediction). The simulator generates deterministic 3D ground-truth trajectories for a 4-armor target across three 5 m motion scenarios (`const_vel`, `spin`, `accel_reverse`), projects visible armor corners to 2D with configurable pixel and IMU noise, and runs a 1:1 Python port of the upstream `auto_aim_` frontend (`solvePnPGeneric(IPPE)` + 4-DoF analytical BA) and backend estimators (15D CV EKF and 15+18D CV-CA IMM) on the exact same observation stream. It outputs stage-by-stage error attribution metrics (PnP/BA pose error, IPPE flip rate, Huber activation rate, velocity RMSE, NEES/NIS, and 0.3125 s forward-predicted armor center error) as JSON/CSV alongside a single-file self-contained Plotly.js HTML report for synchronized 2D/3D/time-series A/B comparison.
+- **N1. 换向静摩擦前馈 $\tau_c$ 降级为可选消融项**：实车易随温度/线束漂移，且 $k$-skip 锁板段已单向运动，先验证纯惯量前馈 $J\ddot{\psi}_{\text{ref}}$；若保留需补充辨识方法与 70%–80% 保守系数。
+- **N2. 砍掉 `a_pitch` 协议字段（YAGNI）**：4–5 m 小陀螺 Pitch 轴缓变，无需为 Pitch 增加加速度前馈与串口字段。
+- **N3. 统一两阶段命名并补齐符号/术语说明**：统一 `q_vel_max / Q_yaw_vel`、`aim_yaw_acc / plan.yaw_acc / a_yaw`；删除 [L133](file:///home/lbw/Project/RM2027/sim_far/design_draft.md#L133) 悬空的“绿色滤波曲线”引用；说明 `sentry.yaml` 为统一实车配置文件。
 
-### Implementation Plan paraphrase
-> The implementation plan creates a Python >= 3.10 package (`sim_far`) with `numpy`, `opencv-python`, and `pyyaml` as runtime dependencies and a `sim-far` CLI entry point. It decomposes the six-stage pipeline into modular files: typed configs (`config.py`), frame/result schemas (`types.py`), geometry helpers (`math_utils.py`), 5 m scenario generation (`scenarios.py`), 2D projection and noise injection (`sensor.py`), the IPPE + 4-DoF BA frontend (`solver.py`), generic EKF and 15+18D CV-CA IMM engines (`ekf.py`), target tracking and state machine (`tracker.py`), stage-wise metrics and JSON/CSV export (`metrics.py`), single-file Plotly.js HTML generation (`report_html.py`), and CLI orchestration (`cli.py`). Verification consists of unit tests for the solver and estimators (`test_solver.py`, `test_estimator.py`), an end-to-end CLI test (`test_e2e_cli.py`), `ruff` linting, and a manual 10 s `spin` run checked for 2–5 s runtime and interactive HTML rendering.
+---
+
+## 二、追踪矩阵（Traceability Matrix）
+
+| 综合条目 | 严重度 | 来源评审员与原始编号 |
+| :--- | :---: | :--- |
+| **B1** 拨弹盘延迟双重计入与窗口错位 | 🔴 Blocker | `egm-inventive-catalyst` #1、`egm-design` #1 |
+| **B2** 串口协议缺失字段 + 单位/时钟/超时漏洞 | 🔴 Blocker | `egm-comprehension` #1/#2、`egm-design` #2、`egm-implementation-readiness` #2/#3、`egm-inventive-catalyst` #3 |
+| **B3** 状态机/双门控缺失阈值、单发锁存与闭环 | 🔴 Blocker | `egm-design` #3、`egm-implementation-readiness` #1/#3、`egm-comprehension` #3、`egm-zoom-out` #2 |
+| **M1** 时变 $Q_k$ 破坏缓存 + 200 ms 时域失配 | 🟡 Major | `egm-zoom-out` #1、`egm-inventive-catalyst` #2、`egm-design` #4、`egm-implementation-readiness` #4 |
+| **M2** $k$ 值滞回/平移裕度 + $\cos\alpha$/Pitch 门控 | 🟡 Major | `egm-design` #4/#5、`egm-comprehension` #4 |
+| **M3** 消融顺序、默认值、分布定义与验收标准 | 🟡 Major | `egm-zoom-out` #3/#5、`egm-implementation-readiness` #4/#5/#6 |
+| **N1–N3** 静摩擦降级、`a_pitch` YAGNI、命名/术语 | 🟢 Nit | `egm-zoom-out` #3/#4、`egm-design` #6、`egm-comprehension` #5/#6、`egm-implementation-readiness` #7 |
