@@ -206,23 +206,41 @@ def compute_k_skip(
     max_yaw_acc: float,
     prev_k: int = 1,
     armor_num: int = 4,
+    lam_wait: float = 0.8,
+    switch_penalty: float = 0.35,
 ) -> int:
-    """Compute sub-harmonic k-skip factor with hysteresis so trajectory stays inside physical bandwidth."""
+    """Select optimal skip s in {0,1,2,3} (k = s+1) via frequency/jerk cost + switch penalty."""
     w = abs(vyaw)
-    if w < 3.5 or dist < 0.5:
+    if w < 1.5 or dist < 0.5:
         return 1
     f_plate = armor_num * w / (2.0 * math.pi)
+    t_plate = 1.0 / max(1e-3, f_plate)
     amp = max(0.01, radius / dist)
     a_avail = max(5.0, max_yaw_acc - 3.0)
     f_max = math.sqrt(a_avail / amp) / (2.0 * math.pi)
-    raw_k = int(math.ceil(f_plate / max(0.5, 0.85 * f_max)))
-    raw_k = max(1, min(armor_num, raw_k))
-    # Hysteresis: only change k if clearly past threshold
-    if raw_k != prev_k:
-        f_border = 0.85 * f_max * (prev_k if raw_k > prev_k else (prev_k - 1))
-        if abs(f_plate - f_border) < 0.35:
-            return prev_k
-    return raw_k
+
+    r_u = 1.0 / (a_avail * a_avail)
+    r_jerk = r_u / ((2.0 * math.pi * f_max) ** 2)
+    prev_s = max(0, min(armor_num - 1, prev_k - 1))
+
+    best_s = prev_s
+    best_cost = float("inf")
+    for s in range(armor_num):
+        k = s + 1
+        f_eff = f_plate / k
+        omega_f = 2.0 * math.pi * f_eff
+        a_need = (omega_f * omega_f) * amp
+        a_sat = max(0.0, a_need - a_avail)
+        err_cost = 12.0 * (a_sat / a_avail) ** 2
+        u_cost = r_u * (min(a_need, a_avail) ** 2)
+        jerk_cost = r_jerk * ((omega_f * a_need) ** 2) * 0.35
+        wait_cost = lam_wait * s * t_plate * 4.0
+        sw_cost = switch_penalty if s != prev_s else 0.0
+        tot = err_cost + u_cost + jerk_cost + wait_cost + sw_cost
+        if tot < best_cost:
+            best_cost = tot
+            best_s = s
+    return best_s + 1
 
 
 class AutoAimPlanner:
@@ -238,6 +256,7 @@ class AutoAimPlanner:
         )
         self.locked_plate_id: Optional[int] = None
         self.prev_k: int = 1
+        self.w_filt: float = 0.0
         self.shot_seq: int = 0
         self.lock_vyaw_sign: float = 0.0
 
@@ -299,13 +318,8 @@ class AutoAimPlanner:
         x_hit = state_at_fn(hit_dt)
         vyaw_est = float(x_hit[7]) if x_hit.shape[0] > 7 else 0.0
         r_est = float(x_hit[8]) if x_hit.shape[0] > 8 else 0.2
-
-        # Compute k-skip factor (M2)
-        if self.cfg.k_skip_enabled:
-            k_skip = compute_k_skip(vyaw_est, target_dist, r_est, self.cfg.max_yaw_acc, self.prev_k, armor_num)
-        else:
-            k_skip = 1
-        self.prev_k = k_skip
+        # Layer 3 anti-chatter: EMA low-pass filter on |vyaw|
+        self.w_filt = 0.95 * self.w_filt + 0.05 * abs(vyaw_est)
 
         # Select committed armor plate (SLEW / LOCK 2-state machine, B3)
         def _armor_facing_alpha(x_s: np.ndarray, aid: int) -> Tuple[np.ndarray, float, float]:
@@ -316,23 +330,34 @@ class AutoAimPlanner:
             alpha = limit_rad(ang - los)
             return axyz, d_xy, alpha
 
+        # Layer 2 anti-chatter: only update k_skip at cycle boundaries (not mid-lock)
+        if not self.cfg.k_skip_enabled:
+            k_skip = 1
+            self.prev_k = 1
+        elif self.locked_plate_id is None:
+            k_skip = compute_k_skip(self.w_filt, target_dist, r_est, self.cfg.max_yaw_acc, self.prev_k, armor_num)
+            self.prev_k = k_skip
+        else:
+            k_skip = self.prev_k
+
         if k_skip > 1:
             # Check reversal fallback
             if self.locked_plate_id is not None and self.lock_vyaw_sign * vyaw_est < -1.0:
                 self.locked_plate_id = None
 
             if self.locked_plate_id is None:
-                # Pick closest plate initially
                 best_id = min(range(armor_num), key=lambda i: _armor_facing_alpha(x_hit, i)[1])
                 self.locked_plate_id = best_id
                 self.lock_vyaw_sign = 1.0 if vyaw_est >= 0 else -1.0
                 self.shot_seq += 1
             else:
                 _, _, cur_alpha = _armor_facing_alpha(x_hit, self.locked_plate_id)
-                # Once locked plate rotates past exit edge, commit to next k-th plate
+                # Once locked plate rotates past exit edge, re-evaluate k_skip and commit to next plate
                 if (vyaw_est > 0 and cur_alpha > self.cfg.lock_alpha_rad) or (
                     vyaw_est < 0 and cur_alpha < -self.cfg.lock_alpha_rad
                 ):
+                    k_skip = compute_k_skip(self.w_filt, target_dist, r_est, self.cfg.max_yaw_acc, self.prev_k, armor_num)
+                    self.prev_k = k_skip
                     step = -k_skip if vyaw_est > 0 else k_skip
                     self.locked_plate_id = (self.locked_plate_id + step) % armor_num
                     self.shot_seq += 1
