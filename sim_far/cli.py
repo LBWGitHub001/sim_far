@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from sim_far.config import EkfConfig, NoiseConfig, SimConfig
 from sim_far.metrics import compute_metrics, export_frames_csv, export_summary_json
-from sim_far.report_html import generate_html_report
+from sim_far.rlog_replay import ReplayMetrics, export_replay_summary, replay_rlog
 from sim_far.scenarios import generate_scenario
 from sim_far.sensor import SensorSimulator
 from sim_far.solver import PoseSolver
@@ -103,8 +103,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_p.add_argument("--estimators", type=str, default="cv_ekf,cv_ca_imm")
     run_p.add_argument("--out-dir", type=str, default="out/run")
 
+    rep_p = sub.add_parser("replay", help="Replay real-vehicle .rlog file(s)")
+    rep_p.add_argument("logs", nargs="+", help="Path(s) to .rlog files or directories")
+    rep_p.add_argument("--target", type=str, default="three", help="Target armor name filter (or 'all')")
+    rep_p.add_argument("--estimators", type=str, default="cv_ekf,cv_ca_imm")
+    rep_p.add_argument("--dt-pred", type=float, default=5.0 / 16.0)
+    rep_p.add_argument("--out-dir", type=str, default="out/replay")
+
+    srv_p = sub.add_parser("serve", help="Start OmniScope-style interactive visual replay web server")
+    srv_p.add_argument("--logs-dir", type=str, default="logs")
+    srv_p.add_argument("--log", type=str, default="run_1797949168200200447.rlog")
+    srv_p.add_argument("--port", type=int, default=8765)
+    srv_p.add_argument("--open", action="store_true")
+
+    ver_p = sub.add_parser("verify", help="Verify forward prediction at specified horizons (ms) against future log observations")
+    ver_p.add_argument("logs", nargs="+", help="Path(s) to .rlog files or directories")
+    ver_p.add_argument("--horizons-ms", type=str, default="100,200,300,312.5,350,400")
+    ver_p.add_argument("--hit-tol-mm", type=float, default=67.5)
+    ver_p.add_argument("--out-dir", type=str, default="out/verify")
+
     args = parser.parse_args(argv)
     if args.cmd == "run":
+        from sim_far.report_html import generate_html_report
+
         t0 = time.perf_counter()
         cfg = SimConfig(
             scenario=args.scenario,
@@ -136,6 +157,77 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{m.pred_theoretical_hit_rate*100:>7.1f}%"
             )
         print(f"Artifacts written to: {out_dir.resolve()}")
+        return 0
+
+    if args.cmd == "replay":
+        t0 = time.perf_counter()
+        log_paths: List[Path] = []
+        for p_str in args.logs:
+            p = Path(p_str)
+            if p.is_dir():
+                log_paths.extend(sorted(p.glob("*.rlog")))
+            else:
+                log_paths.append(p)
+
+        est_names = [s.strip() for s in args.estimators.split(",") if s.strip()]
+        target_filter = None if args.target == "all" else args.target
+        all_metrics: List[ReplayMetrics] = []
+
+        print(
+            f"{'Log':<30} {'Est':<10} {'Avail':>6} {'Dist':>5} {'NIS':>6} "
+            f"{'dV_rms':>7} {'AccRMS':>7} {'dW_rms':>7} {'muCA':>5} {'0.31sPln':>9} {'Hit%':>6}"
+        )
+        for lp in log_paths:
+            res = replay_rlog(
+                lp,
+                target_name=target_filter,
+                estimator_names=est_names,
+                dt_pred=args.dt_pred,
+            )
+            for name, m in res.items():
+                all_metrics.append(m)
+                print(
+                    f"{m.log_name:<30} {name:<10} {m.track_availability_rate*100:>5.1f}% "
+                    f"{m.dist_median_m:>5.2f} {m.nis_mean:>6.2f} "
+                    f"{m.vel_diff_rms_mps:>7.3f} {m.vel_accel_rms_mps2:>7.2f} "
+                    f"{m.vyaw_diff_rms_radps:>7.3f} {m.mu_ca_mean:>5.2f} "
+                    f"{m.pred_armor_plane_rmse_m*1000:>8.1f}mm {m.pred_hit_rate*100:>5.1f}%"
+                )
+
+        out_dir = Path(args.out_dir)
+        export_replay_summary(all_metrics, out_dir / "replay_summary.json")
+        elapsed = time.perf_counter() - t0
+        print(f"\nReplayed {len(log_paths)} log(s) in {elapsed:.2f} s. Summary: {(out_dir / 'replay_summary.json').resolve()}")
+        return 0
+
+    if args.cmd == "serve":
+        from sim_far.web_replay import serve_replay
+
+        serve_replay(
+            logs_dir=Path(args.logs_dir),
+            default_log=args.log,
+            port=args.port,
+            open_browser=args.open,
+        )
+        return 0
+
+    if args.cmd == "verify":
+        from sim_far.verify import run_verify
+
+        log_paths = []
+        for p_str in args.logs:
+            p = Path(p_str)
+            if p.is_dir():
+                log_paths.extend(sorted(p.glob("*.rlog")))
+            else:
+                log_paths.append(p)
+        horizons = [float(x.strip()) for x in args.horizons_ms.split(",") if x.strip()]
+        run_verify(
+            log_paths=log_paths,
+            horizons_ms=horizons,
+            hit_tol_mm=args.hit_tol_mm,
+            out_path=Path(args.out_dir) / "verify_summary.json",
+        )
         return 0
     return 1
 
